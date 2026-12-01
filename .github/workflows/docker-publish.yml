@@ -73,53 +73,150 @@ jobs:
   publish:
     needs: decide
     if: needs.decide.outputs.build == 'true'
-    runs-on: ubuntu-latest
-    env:
-      VERSION: ${{ needs.decide.outputs.version }}
-      # 'true' only for a manually-dispatched dry run; 'false' for real pushes.
-      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+    # One native runner per CPU family: arm64 is never emulated.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
-      - uses: docker/setup-qemu-action@v3      # amd64 + arm/v7 emulation
-      - uses: docker/setup-buildx-action@v3
 
       - name: Log in to Docker Hub
-        if: env.DRY_RUN != 'true'
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
         uses: docker/login-action@v3
         with:
           username: gauravsuman007
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # Slim (no ffmpeg) -> :<version> and :latest. latest ALWAYS tracks slim.
-      - name: Build slim (latest + version)
-        uses: docker/build-push-action@v6
+      # 32-bit ARM only; arm64 runs natively on this runner.
+      - uses: docker/setup-qemu-action@v3
+        if: matrix.arch == 'arm64'
         with:
-          context: .
-          platforms: ${{ env.PLATFORMS }}
-          push: ${{ env.DRY_RUN != 'true' }}
-          provenance: false
-          sbom: false
-          tags: |
-            ${{ env.IMAGE }}:${{ env.VERSION }}
-            ${{ env.IMAGE }}:latest
+          platforms: arm
 
-      # ffmpeg build -> :<version>-thumbnails.
-      - name: Build thumbnails (ffmpeg)
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build slim
+        id: slim
         uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: ${{ env.PLATFORMS }}
-          build-args: INCLUDE_FFMPEG=1
-          push: ${{ env.DRY_RUN != 'true' }}
           provenance: false
           sbom: false
-          tags: ${{ env.IMAGE }}:${{ env.VERSION }}-thumbnails
+          platforms: ${{ matrix.arch == 'amd64' && 'linux/amd64,linux/386' || 'linux/arm64,linux/arm/v7' }}
+          outputs: >-
+            ${{ (!(github.event_name == 'workflow_dispatch' && inputs.dry_run)) && 'type=image,"name=gauravsuman007/megabasterd-py",push-by-digest=true,name-canonical=true,push=true' || 'type=cacheonly' }}
+          cache-from: type=gha,scope=slim-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=slim-${{ matrix.arch }}
+
+      - name: Build thumbnails
+        id: thumbnails
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          build-args: INCLUDE_FFMPEG=1
+          provenance: false
+          sbom: false
+          platforms: ${{ matrix.arch == 'amd64' && 'linux/amd64,linux/386' || 'linux/arm64,linux/arm/v7' }}
+          outputs: >-
+            ${{ (!(github.event_name == 'workflow_dispatch' && inputs.dry_run)) && 'type=image,"name=gauravsuman007/megabasterd-py",push-by-digest=true,name-canonical=true,push=true' || 'type=cacheonly' }}
+          cache-from: type=gha,scope=thumbnails-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=thumbnails-${{ matrix.arch }}
+
+      - name: Export slim digest
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        env:
+          DIGEST: ${{ steps.slim.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests/slim
+          touch "/tmp/digests/slim/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        with:
+          name: digest-slim-${{ matrix.arch }}
+          path: /tmp/digests/slim/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Export thumbnails digest
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        env:
+          DIGEST: ${{ steps.thumbnails.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests/thumbnails
+          touch "/tmp/digests/thumbnails/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        with:
+          name: digest-thumbnails-${{ matrix.arch }}
+          path: /tmp/digests/thumbnails/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    needs: [decide, publish]
+    if: needs.decide.outputs.build == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log in to Docker Hub
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        uses: docker/login-action@v3
+        with:
+          username: gauravsuman007
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-slim-*
+          path: /tmp/digests/slim
+          merge-multiple: true
+
+      - name: Publish the multi-arch slim manifest
+        working-directory: /tmp/digests/slim
+        env:
+          IMAGES: "gauravsuman007/megabasterd-py"
+          TAGS: "gauravsuman007/megabasterd-py:${{ needs.decide.outputs.version }},gauravsuman007/megabasterd-py:latest"
+        run: |
+          set -euo pipefail
+          for image in $(tr ',' ' ' <<< "$IMAGES"); do
+            args=()
+            while read -r tag; do
+              if [[ "$tag" == "$image:"* ]]; then args+=(-t "$tag"); fi
+            done < <(tr ',' '\n' <<< "$TAGS")
+            docker buildx imagetools create "${args[@]}" $(printf "$image@sha256:%s " *)
+            docker buildx imagetools inspect "${args[1]}"
+          done
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-thumbnails-*
+          path: /tmp/digests/thumbnails
+          merge-multiple: true
+
+      - name: Publish the multi-arch thumbnails manifest
+        working-directory: /tmp/digests/thumbnails
+        env:
+          IMAGES: "gauravsuman007/megabasterd-py"
+          TAGS: "gauravsuman007/megabasterd-py:${{ needs.decide.outputs.version }}-thumbnails"
+        run: |
+          set -euo pipefail
+          for image in $(tr ',' ' ' <<< "$IMAGES"); do
+            args=()
+            while read -r tag; do
+              if [[ "$tag" == "$image:"* ]]; then args+=(-t "$tag"); fi
+            done < <(tr ',' '\n' <<< "$TAGS")
+            docker buildx imagetools create "${args[@]}" $(printf "$image@sha256:%s " *)
+            docker buildx imagetools inspect "${args[1]}"
+          done
 
       - name: Summary
-        shell: bash
-        run: |
-          if [ "${{ env.DRY_RUN }}" = "true" ]; then
-            echo "🧪 Dry run — built ${PLATFORMS} for :${VERSION}, :latest, :${VERSION}-thumbnails. Nothing pushed." >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "🚀 Pushed ${IMAGE}: :${VERSION}, :latest (slim), :${VERSION}-thumbnails — ${PLATFORMS}." >> "$GITHUB_STEP_SUMMARY"
-          fi
+        run: echo "🚀 Pushed gauravsuman007/megabasterd-py:${{ needs.decide.outputs.version }}, :latest (slim) and :${{ needs.decide.outputs.version }}-thumbnails" >> "$GITHUB_STEP_SUMMARY"
